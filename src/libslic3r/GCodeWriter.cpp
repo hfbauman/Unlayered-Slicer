@@ -954,12 +954,12 @@ std::string GCodeWriter::lazy_lift(LiftType lift_type, bool spiral_vase)
     double target_lift = 0;
     {
         //BBS
-        int extruder_id = filament()->extruder_id();
-        int filament_id = filament()->id();
-        double above = this->config.retract_lift_above.get_at(extruder_id);
-        double below = this->config.retract_lift_below.get_at(extruder_id);
+        // The filament's column, like Extruder::z_hop(): a filament can override the printer's lift limits.
+        const int config_index = filament()->config_index();
+        double above = this->config.retract_lift_above.get_at(config_index);
+        double below = this->config.retract_lift_below.get_at(config_index);
         if (m_pos.z() >= above && (m_pos.z() <= below || below == 0.))
-            target_lift = this->config.z_hop.get_at(filament_id);
+            target_lift = this->config.z_hop.get_at(config_index);
     }
     // BBS
     if (m_lifted == 0 && m_to_lift == 0 && target_lift > 0) {
@@ -989,12 +989,12 @@ std::string GCodeWriter::eager_lift(const LiftType type) {
     double target_lift = 0;
     {
         //BBS
-        int extruder_id = filament()->extruder_id();
-        int filament_id = filament()->id();
-        double above = this->config.retract_lift_above.get_at(extruder_id);
-        double below = this->config.retract_lift_below.get_at(extruder_id);
+        // The filament's column, like Extruder::z_hop(): a filament can override the printer's lift limits.
+        const int config_index = filament()->config_index();
+        double above = this->config.retract_lift_above.get_at(config_index);
+        double below = this->config.retract_lift_below.get_at(config_index);
         if (m_pos.z() >= above && (m_pos.z() <= below || below == 0.))
-            target_lift = this->config.z_hop.get_at(filament_id);
+            target_lift = this->config.z_hop.get_at(config_index);
     }
 
     // BBS: spiral lift only safe with known position
@@ -1045,31 +1045,90 @@ std::string GCodeWriter::travel_to_xyz(const Vec3d &point, const std::string &co
     //BBS: a z_hop need to be handle when travel
     if (std::abs(m_to_lift) > EPSILON) {
         assert(std::abs(m_lifted) < EPSILON);
-        //BBS: don't need to do real lift if the current position is absolutely same with target.
-        //This ususally happens when the last extrusion line is short and the end of wipe position
-        //is same with the traget point by chance.
-        //UNLAYERED_MOD
-        /*if ((!this->is_current_position_clear() || m_pos != dest_point) &&
-            m_to_lift + m_pos(2) > point(2)) {
-            m_lifted = m_to_lift + m_pos(2) - point(2);
-            dest_point(2) = m_to_lift + m_pos(2);
-        }*/
+        if (trafo.linear().isApprox(Eigen::Matrix3d::Identity())) {
+            // Planar move: preserve Orca's lift retention so multi-waypoint detours stay lifted
+            // until the destination (or unlift()), and support SpiralLift/SlopeLift/NormalLift.
+            if ((!this->is_current_position_clear() || m_pos != dest_point) &&
+                m_to_lift + m_pos(2) > dest_point(2)) {
+                m_lifted = m_to_lift + m_pos(2) - dest_point(2);
+                dest_point(2) = m_to_lift + m_pos(2);
+            }
+            m_to_lift = 0.;
+
+            const LiftType effective_lift_type = (m_nonplanar || m_force_normal_lift) ? LiftType::NormalLift : m_to_lift_type;
+            std::string slop_move;
+            //BBS: minus plate offset
+            Vec3d source = { m_pos(0) - m_x_offset, m_pos(1) - m_y_offset, m_pos(2) };
+            Vec3d target = { dest_point(0) - m_x_offset, dest_point(1) - m_y_offset, dest_point(2) };
+            Vec3d delta = target - source;
+            Vec2d delta_no_z = { delta(0), delta(1) };
+            //BBS: don't need slope travel because we don't know where is the source position the first time
+            //BBS: Also don't need to do slope move or spiral lift if x-y distance is absolute zero
+            if (delta(2) > 0 && delta_no_z.norm() != 0.0f) {
+                if (effective_lift_type == LiftType::SpiralLift && this->is_current_position_clear()) {
+                    double radius = delta(2) / (2 * PI * atan(this->filament()->travel_slope()));
+                    Vec2d ij_offset = radius * delta_no_z.normalized();
+                    ij_offset = { -ij_offset(1), ij_offset(0) };
+                    const Vec2d spiral_center = { source.x() + ij_offset.x(), source.y() + ij_offset.y() };
+                    if (this->spiral_lift_fits_printable_area(spiral_center, radius))
+                        slop_move = this->_spiral_travel_to_z(target(2), ij_offset, "spiral lift Z");
+                    else
+                        slop_move = _travel_to_z(target.z(), "normal lift Z");
+                }
+                else if (effective_lift_type == LiftType::SlopeLift &&
+                    this->is_current_position_clear() &&
+                    atan2(delta(2), delta_no_z.norm()) < this->filament()->travel_slope()) {
+                    Vec2d temp = delta_no_z.normalized() * delta(2) / tan(this->filament()->travel_slope());
+                    Vec3d slope_top_point = Vec3d(temp(0), temp(1), delta(2)) + source;
+                    GCodeG1Formatter w0(config.high_precision_gcode.value);
+                    w0.emit_xyz(has_axis_remap() ? apply_axis_remap(slope_top_point) : slope_top_point);
+                    w0.emit_f(travel_speed * 60.0);
+                    w0.emit_comment(GCodeWriter::full_gcode_comment, comment);
+                    slop_move = w0.string();
+                }
+                else if (effective_lift_type == LiftType::NormalLift && ! this->must_skip_lift_now()) {
+                    slop_move = _travel_to_z(target.z(), "normal lift Z");
+                }
+            }
+
+            std::string xy_z_move;
+            {
+                GCodeG1Formatter w0(config.high_precision_gcode.value);
+                if (has_axis_remap()) {
+                    // Remap may couple XY with Z; emit full XYZ in machine coordinates.
+                    w0.emit_xyz(apply_axis_remap(target));
+                    w0.emit_f(travel_speed * 60.0);
+                    w0.emit_comment(GCodeWriter::full_gcode_comment, comment);
+                    xy_z_move = w0.string();
+                }
+                else if (this->is_current_position_clear()) {
+                    w0.emit_xyz(target);
+                    w0.emit_f(travel_speed * 60.0);
+                    w0.emit_comment(GCodeWriter::full_gcode_comment, comment);
+                    xy_z_move = w0.string();
+                }
+                else {
+                    w0.emit_xy(Vec2d(target.x(), target.y()));
+                    w0.emit_f(travel_speed * 60.0);
+                    w0.emit_comment(GCodeWriter::full_gcode_comment, comment);
+                    xy_z_move = w0.string() + _travel_to_z(target.z(), comment);
+                }
+            }
+            m_pos = dest_point;
+            this->set_current_position_clear(true);
+            return slop_move + xy_z_move;
+        }
+
+        // UNLAYERED_MOD: rotated frame -- the hop is taken along the chunk's plane normal (liftVec),
+        // which cannot be stored in scalar m_lifted, so emit hop -> traverse -> descend directly.
         Vec3d liftVec = {0, 0, m_to_lift};
-
         liftVec = trafo.rotation() * liftVec;
-        
-
         m_to_lift = 0.;
 
         std::string slop_move;
         //BBS: minus plate offset
         Vec3d source = { m_pos(0) - m_x_offset, m_pos(1) - m_y_offset, m_pos(2) };
         Vec3d target = { dest_point(0) - m_x_offset, dest_point(1) - m_y_offset, dest_point(2) };
-        Vec3d delta = target - source;
-        Vec2d delta_no_z = { delta(0), delta(1) };
-        // UNLAYERED_MOD: the BBS spiral/slope lift variants are not used here — the hop is taken
-        // along the chunk's plane normal (liftVec), so it is always a plain XYZ move.
-        //
         // UNLAYERED_MOD: only lift in place when we actually know where the head is. After custom
         // start / tool-change / timelapse G-code the writer's position is fictional — m_pos is still
         // the origin — so this move commands an X/Y the head was never at. With a plate offset
@@ -1117,18 +1176,18 @@ std::string GCodeWriter::travel_to_xyz(const Vec3d &point, const std::string &co
         this->set_current_position_clear(true);
         return this->travel_to_xy(to_2d(dest_point));
     }
-    else {
-        /*  In all the other cases, we perform an actual XYZ move and cancel
-            the lift. */
-
-        m_lifted = 0;
-    }
+    // A lifted nozzle that has to end lower travels at the lifted height and descends at the
+    // target, so it never sinks while crossing the print.
+    const bool descend_after_xy = m_lifted > EPSILON && dest_point(2) < m_pos(2) - EPSILON && this->is_current_position_clear() &&
+        (to_2d(dest_point) - to_2d(m_pos)).norm() > EPSILON;
+    /*  In all the other cases, we move to the target Z and cancel the lift: in a single XYZ move,
+        or XY first and then Z after a filament change or when coming down from a lift. */
+    m_lifted = 0;
 
     //BBS: take plate offset into consider
     Vec3d point_on_plate = { dest_point(0) - m_x_offset, dest_point(1) - m_y_offset, dest_point(2) };
     std::string out_string;
     GCodeG1Formatter w(config.high_precision_gcode.value);
-
     // UNLAYERED_MOD — approach a ROTATED frame's target along the chunk normal.
     //
     // The xy-then-z split below is a clearing manoeuvre: travel at the hop height, then come down.
@@ -1172,18 +1231,23 @@ std::string GCodeWriter::travel_to_xyz(const Vec3d &point, const std::string &co
         return out_string;
     }
 
-    if (has_axis_remap()) {
+    if (has_axis_remap() && !descend_after_xy) {
         // BELT_MOD: the mapping may couple XY with Z; emit full XYZ in machine coordinates.
         w.emit_xyz(this->apply_axis_remap(point_on_plate));
         w.emit_f(this->config.travel_speed.get_at(m_cached_extruder_idx) * 60.0);
         w.emit_comment(GCodeWriter::full_gcode_comment, comment);
         out_string = w.string();
-    } else if (!this->is_current_position_clear())
+    } else if (!this->is_current_position_clear() || descend_after_xy)
     {
-        //force to move xy first then z after filament change
-        w.emit_xy(Vec2d(point_on_plate.x(), point_on_plate.y()));
+        //force to move xy first then z after filament change, or when coming down from a lift
+        if (has_axis_remap())
+            w.emit_xyz(this->apply_axis_remap(Vec3d(point_on_plate.x(), point_on_plate.y(), m_pos(2))));
+        else
+            w.emit_xy(Vec2d(point_on_plate.x(), point_on_plate.y()));
         w.emit_f(this->travel_xy_speed(false) * 60.0);
         w.emit_comment(GCodeWriter::full_gcode_comment, comment);
+        // The Z move happens at the target, so it is emitted and timed from there.
+        m_pos = Vec3d(dest_point.x(), dest_point.y(), m_pos(2));
         out_string = w.string() + _travel_to_z(point_on_plate.z(), comment);
     } else {
         GCodeG1Formatter w(config.high_precision_gcode.value);

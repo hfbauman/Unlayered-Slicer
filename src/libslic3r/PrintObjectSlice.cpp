@@ -301,26 +301,31 @@ static std::vector<VolumeSlices> slice_volumes_inner(
             MeshSlicingParamsEx params { params_base };
             if (! model_volume->is_negative_volume())
                 params.extra_offset = extra_offset;
-            if (layer_ranges.size() == 1) {
-                if (const PrintObjectRegions::LayerRangeRegions &layer_range = layer_ranges.front(); layer_range.has_volume(model_volume->id())) {
-                    if (model_volume->is_model_part() && print_config.spiral_mode) {
-                        auto it = std::find_if(layer_range.volume_regions.begin(), layer_range.volume_regions.end(),
-                            [model_volume](const auto &slice){ return model_volume == slice.model_volume; });
+            if (model_volume->is_model_part() && print_config.spiral_mode) {
+                if (const auto layer_range_it = std::find_if(layer_ranges.begin(), layer_ranges.end(),
+                        [model_volume](const auto &layer_range) { return layer_range.has_volume(model_volume->id()); });
+                    layer_range_it != layer_ranges.end()) {
+                    if (const auto volume_region_it = std::find_if(layer_range_it->volume_regions.begin(), layer_range_it->volume_regions.end(),
+                            [model_volume](const auto &slice) { return model_volume == slice.model_volume; });
+                        volume_region_it != layer_range_it->volume_regions.end()) {
                         params.mode = MeshSlicingParams::SlicingMode::PositiveLargestContour;
                         // Slice the bottom layers with SlicingMode::Regular.
                         // This needs to be in sync with LayerRegion::make_perimeters() spiral_mode!
-                        const PrintRegionConfig &region_config = it->region->config();
+                        const PrintRegionConfig &region_config = volume_region_it->region->config();
                         params.slicing_mode_normal_below_layer = size_t(region_config.bottom_shell_layers.value);
                         for (; params.slicing_mode_normal_below_layer < zs.size() && zs[params.slicing_mode_normal_below_layer] < region_config.bottom_shell_thickness - EPSILON;
                             ++ params.slicing_mode_normal_below_layer);
                     }
+                }
+            }
+            if (layer_ranges.size() == 1) {
+                if (const PrintObjectRegions::LayerRangeRegions &layer_range = layer_ranges.front(); layer_range.has_volume(model_volume->id())) {
                     out.push_back({
                         model_volume->id(),
                         slice_volume(*model_volume, zs, params, throw_on_cancel_callback)
                     });
                 }
             } else {
-                assert(! print_config.spiral_mode);
                 slicing_ranges.clear();
                 for (const PrintObjectRegions::LayerRangeRegions &layer_range : layer_ranges)
                     if (layer_range.has_volume(model_volume->id()))
@@ -1097,7 +1102,17 @@ void PrintObject::update_slice_frame()
         // UNLAYERED_MOD -- this instance's own extent (see the pivot above): bounding_box_exact()
         // and mesh() cover every instance of the object.
         Eigen::Vector3d box_min, new_box_min;
-        if (several_copies && ! this->instances().empty()) {
+        if (m_print->config().belt_printer.value) {
+            // BELT_MOD: m_trafo already carries XYZ shrinkage compensation; measure the rotated
+            // minimum from the compensated mesh so slice z=0 lands on its true bottom.
+            box_min = this->model_object()->bounding_box_exact().min;
+            BoundingBoxf3 bb;
+            const Transform3d trafo = tempTrafo * m_trafo;
+            for (const ModelVolume *v : this->model_object()->volumes)
+                if (v->is_model_part())
+                    bb.merge(v->mesh().transformed_bounding_box(trafo * v->get_matrix()));
+            new_box_min = bb.defined ? bb.min : Eigen::Vector3d::Zero();
+        } else if (several_copies && ! this->instances().empty()) {
             box_min     = this->model_object()->instance_bounding_box(*this->instances().front().model_instance).min;
             // R * m_trafo rotates about the instance's own origin: identical to rotating the placed
             // mesh about `center`, without touching the other instances.

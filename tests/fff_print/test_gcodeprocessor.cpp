@@ -555,9 +555,15 @@ TEST_CASE("Each cube's raft is its support, centered below it", "[GCodeProcessor
 {
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
     config.set_deserialize_strict({ { "skirt_loops", 0 }, { "brim_type", "no_brim" }, { "raft_layers", 3 } });
+    // Separate the cubes so their expanded rafts do not intrude under the neighboring cube
+    // (SupportNeighbourClip trims overlapping rafts when cubes are placed touching at 0 mm).
+    TriangleMesh cube_a = Test::cube(20);
+    TriangleMesh cube_b = Test::cube(20);
+    cube_a.translate(50.f, 90.f, 0.f);
+    cube_b.translate(120.f, 90.f, 0.f);
     Print print;
     Model model;
-    Test::init_print({ Test::cube(20), Test::cube(20) }, print, model, config);
+    Test::init_print({ std::move(cube_a), std::move(cube_b) }, print, model, config, nullptr, false);
     GCodeProcessorResult result;
     Test::gcode(print, &result);
 
@@ -654,6 +660,36 @@ TEST_CASE("Each extrusion weighs its filament's density", "[GCodeProcessor]")
     const Vec3d light = center_of(masses[0]->total());
     const Vec3d dense = center_of(masses[1]->total());
     CHECK_THAT((plate - light).dot(dense - light) / (dense - light).squaredNorm(), Catch::Matchers::WithinAbs(0.75, 0.01));
+}
+
+TEST_CASE("A reset processor does not keep the previous G-code's pressure advance", "[GCodeProcessor][Regression]")
+{
+    FullPrintConfig config;
+    config.gcode_flavor.value = gcfMarlinFirmware;
+    GCodeProcessor processor;
+    // Streams G-code through the same processor, resetting it first as a reused one is.
+    const auto process = [&](const std::string &gcode) {
+        processor.reset();
+        processor.initialize("stream.gcode");
+        processor.initialize_result_moves();
+        processor.apply_config(config);
+        processor.process_buffer(gcode);
+        processor.finalize(false);
+        return processor.result().moves;
+    };
+    const auto is_extrusion = [](const GCodeProcessorResult::MoveVertex &move) { return move.type == EMoveType::Extrude; };
+    const std::string square = "M83\nG90\nG1 X10 Y10 Z0.2 F12000\nG1 X50 Y10 E2 F3000\nG1 X50 Y50 E2\nG1 X10 Y50 E2\nG1 X10 Y10 E2\n";
+
+    const std::vector<GCodeProcessorResult::MoveVertex> with_pa = process("M900 K0.05\n" + square);
+    REQUIRE(std::any_of(with_pa.begin(), with_pa.end(), is_extrusion));
+    for (const GCodeProcessorResult::MoveVertex &move : with_pa)
+        if (is_extrusion(move))
+            CHECK_THAT(move.pressure_advance, Catch::Matchers::WithinAbs(0.05, 1e-6));
+
+    const std::vector<GCodeProcessorResult::MoveVertex> without_pa = process(square);
+    REQUIRE(std::any_of(without_pa.begin(), without_pa.end(), is_extrusion));
+    for (const GCodeProcessorResult::MoveVertex &move : without_pa)
+        CHECK(move.pressure_advance == 0.0f);
 }
 
 namespace {
